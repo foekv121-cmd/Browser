@@ -1,0 +1,249 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the app files
+        run: |
+          mkdir -p src/main/java/com/pocket/console
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'PocketBrowser'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.pocket.console'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.pocket.console'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="Pocket Browser" android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/pocket/console/MainActivity.java <<'EOF'
+          package com.pocket.console;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.text.Spannable;
+          import android.text.SpannableString;
+          import android.text.style.ForegroundColorSpan;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.inputmethod.EditorInfo;
+          import android.webkit.ConsoleMessage;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.*;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+              WebView web;
+              EditText url, cmd;
+              TextView log;
+              ScrollView scroll;
+              LinearLayout console;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = column();
+
+                  LinearLayout top = new LinearLayout(this);
+                  url = field("Search or type a URL", InputType.TYPE_TEXT_VARIATION_URI);
+                  url.setSelectAllOnFocus(true);
+                  url.setOnEditorActionListener((v, a, e) -> { go(url.getText().toString()); return true; });
+                  button(top, "◀", () -> { if (web.canGoBack()) web.goBack(); });
+                  top.addView(url, new LinearLayout.LayoutParams(0, -2, 1));
+                  button(top, "⟳", () -> web.reload());
+                  button(top, "</>", () -> console.setVisibility(
+                          console.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+                  root.addView(top);
+
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.getSettings().setBuiltInZoomControls(true);
+                  web.getSettings().setDisplayZoomControls(false);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void doUpdateVisitedHistory(WebView v, String address, boolean reload) {
+                          url.setText(address);
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onConsoleMessage(ConsoleMessage m) {
+                          int color = m.messageLevel() == ConsoleMessage.MessageLevel.ERROR ? 0xFFFF8080
+                                  : m.messageLevel() == ConsoleMessage.MessageLevel.WARNING ? 0xFFFFCC55 : 0xFFE6ECF8;
+                          print(m.message() + "  (line " + m.lineNumber() + ")", color);
+                          return true;
+                      }
+                  });
+                  root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  console = column();
+                  LinearLayout tools = new LinearLayout(this);
+                  button(tools, "Edit text", () -> js("document.designMode = document.designMode === 'on' ? 'off' : 'on'"));
+                  button(tools, "Edit HTML", this::editHtml);
+                  button(tools, "Clear", () -> log.setText(""));
+                  console.addView(tools);
+
+                  log = new TextView(this);
+                  log.setTypeface(Typeface.MONOSPACE);
+                  log.setTextIsSelectable(true);
+                  log.setPadding(16, 8, 16, 8);
+                  scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  console.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  LinearLayout bottom = new LinearLayout(this);
+                  cmd = field("JavaScript", InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+                  cmd.setTypeface(Typeface.MONOSPACE);
+                  cmd.setOnEditorActionListener((v, a, e) -> { runCommand(); return true; });
+                  bottom.addView(cmd, new LinearLayout.LayoutParams(0, -2, 1));
+                  button(bottom, "Run", this::runCommand);
+                  console.addView(bottom);
+                  root.addView(console, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  setContentView(root);
+                  web.loadUrl("https://www.google.com");
+              }
+
+              LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              EditText field(String hint, int variation) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setSingleLine(true);
+                  e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | variation);
+                  e.setImeOptions(EditorInfo.IME_ACTION_GO);
+                  return e;
+              }
+
+              void button(LinearLayout parent, String label, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setOnClickListener(v -> action.run());
+                  parent.addView(b, new LinearLayout.LayoutParams(-2, -2));
+              }
+
+              void go(String text) {
+                  String t = text.trim();
+                  if (t.isEmpty()) return;
+                  if (!t.matches("(?i)^https?://.*")) {
+                      t = t.contains(".") && !t.contains(" ") ? "https://" + t
+                              : "https://www.google.com/search?q=" + Uri.encode(t);
+                  }
+                  web.loadUrl(t);
+                  web.requestFocus();
+              }
+
+              void runCommand() {
+                  String code = cmd.getText().toString().trim();
+                  if (code.isEmpty()) return;
+                  cmd.setText("");
+                  js(code.replace('“', '"').replace('”', '"').replace('‘', '\'').replace('’', '\''));
+              }
+
+              void js(String code) {
+                  print("> " + code, 0xFF9AA8C5);
+                  web.evaluateJavascript(code, result -> print("< " + result, 0xFF86A8FF));
+              }
+
+              void print(String text, int color) {
+                  SpannableString line = new SpannableString(text + "\n");
+                  line.setSpan(new ForegroundColorSpan(color), 0, line.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                  if (log.length() > 20000) log.setText("");
+                  log.append(line);
+                  scroll.post(() -> scroll.scrollTo(0, log.getBottom()));
+              }
+
+              void editHtml() {
+                  web.evaluateJavascript("document.documentElement.innerHTML", result -> {
+                      try {
+                          EditText box = new EditText(this);
+                          box.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                                  | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                          box.setTypeface(Typeface.MONOSPACE);
+                          box.setTextSize(12);
+                          box.setGravity(Gravity.TOP);
+                          box.setText(new JSONArray("[" + result + "]").getString(0));
+                          new AlertDialog.Builder(this)
+                                  .setTitle("Edit HTML")
+                                  .setView(box)
+                                  .setPositiveButton("Apply", (d, w) -> web.evaluateJavascript(
+                                          "document.documentElement.innerHTML = "
+                                                  + JSONObject.quote(box.getText().toString()), null))
+                                  .setNegativeButton("Cancel", null)
+                                  .show();
+                      } catch (Exception e) {
+                          print("Could not read the page: " + e.getMessage(), 0xFFFF8080);
+                      }
+                  });
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+
+      - run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PocketBrowser-apk
+          path: build/outputs/apk/debug/*.apk
